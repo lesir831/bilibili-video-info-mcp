@@ -2,6 +2,7 @@ import re
 import requests
 import xml.etree.ElementTree as ET
 import os
+from urllib.parse import parse_qs, urlparse
 
 def get_seesdata() -> str:
     """Get the Bilibili SESSDATA from environment variables"""
@@ -31,29 +32,44 @@ def _get_headers():
         headers['Cookie'] = f'SESSDATA={SESSDATA}'
     return headers
 
-def extract_bvid(url):
-    # 先尝试直接从URL中提取BV号
+def _extract_page(url):
+    """Extract positive 1-based page number from URL query parameter 'p', if present."""
+    try:
+        p_values = parse_qs(urlparse(url).query).get('p')
+        if p_values:
+            page = int(p_values[0])
+            if page >= 1:
+                return page
+    except (ValueError, TypeError):
+        pass
+    return None
+
+def extract_video_ref(url):
+    """Extract (bvid, page) from a Bilibili video URL (including b23.tv short links)."""
     match = re.search(r'BV[a-zA-Z0-9_]+', url)
     if match:
-        return match.group(0)
-    
+        return match.group(0), _extract_page(url)
+
     # 如果是短链接（如b23.tv），则跟踪重定向获取完整URL
     if 'b23.tv' in url:
         try:
             response = requests.head(url, headers=_get_headers(), allow_redirects=True)
             if response.status_code == 200:
-                # 获取最终重定向后的URL
                 final_url = response.url
                 match = re.search(r'BV[a-zA-Z0-9_]+', final_url)
                 if match:
-                    return match.group(0)
+                    return match.group(0), _extract_page(final_url)
         except requests.RequestException as e:
             print(f"Error resolving short URL: {e}")
-    
-    return None
 
-def get_video_basic_info(bvid):
-    """Gets aid and cid for a given bvid."""
+    return None, None
+
+def extract_bvid(url):
+    bvid, _ = extract_video_ref(url)
+    return bvid
+
+def get_video_basic_info(bvid, page=None):
+    """Gets aid and cid for a given bvid and optional 1-based part/page number."""
     headers = _get_headers()
     try:
         params_view = {'bvid': bvid}
@@ -65,7 +81,19 @@ def get_video_basic_info(bvid):
             return None, None, {'error': 'Failed to get video info', 'details': data_view}
 
         video_data = data_view['data']
-        return video_data.get('aid'), video_data.get('cid'), None
+        aid = video_data.get('aid')
+        cid = video_data.get('cid')
+
+        if page is not None:
+            pages = video_data.get('pages') or []
+            matched = next((p for p in pages if p.get('page') == page), None)
+            if matched is None and 1 <= page <= len(pages):
+                matched = pages[page - 1]
+            if matched is None or matched.get('cid') is None:
+                return None, None, {'error': f'Page {page} not found (total pages: {len(pages)})'}
+            cid = matched['cid']
+
+        return aid, cid, None
     except requests.RequestException as e:
         return None, None, {'error': f'Failed to fetch video details: {e}'}
 
